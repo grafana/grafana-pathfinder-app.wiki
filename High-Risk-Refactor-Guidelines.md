@@ -41,6 +41,13 @@ This investigation phase should produce **zero code changes** but inform all sub
 - Existing tests (especially e2e) are your contract validators
 - If e2e tests pass, the refactor preserves behavior
 
+**Contract testing**
+- Investigate whether there is any existing contract testing of the components
+- Propose contract testing on overall behavior of components as part of phase -1
+before refactor begins; the idea is to institute good behavioral safety testing 
+from the outside, before the refactor begins, in order to detect if higher-risk
+extractions change core behaviors.
+
 **Exception**: Only modify existing tests if they test implementation details that necessarily changed, and only after the extraction is stable.
 
 ### 4. Atomic commits with explicit rollback points
@@ -271,12 +278,19 @@ If the codebase uses window globals (a code smell, but reality):
 
 When planning a large refactor, structure your plan with:
 
-### Phase 0: Investigation (no code changes)
+### Phase -1: Investigation (no code changes)
 - [ ] Search for all consumers of code being changed
 - [ ] Document current prop flows
 - [ ] Identify circular dependencies
 - [ ] List test IDs that must be preserved
-- [ ] Create backup branch
+
+### Phase 0: Contract Testing (additive tests only; no code changes)
+- [ ] Read phase 0 outputs
+- [ ] Create contract or other tests recommended by Phase 0
+- [ ] Perform a principal engineer level code review of the resulting tests,
+with an eye towards maintainbility. Ensure tests focus on behavior, not implementation
+- [ ] Update risk estimates in the planning document, and produce an assessment: do these
+tests reduce the risk of a refactor?  Where and how?
 
 ### Phase 1: Low-risk extractions
 - [ ] Pure utilities with unit tests
