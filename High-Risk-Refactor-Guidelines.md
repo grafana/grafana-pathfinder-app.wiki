@@ -1,6 +1,6 @@
 # High-Risk Refactoring Guidelines
 
-This document captures proven techniques for executing complex, high-risk refactors in this codebase. These guidelines were derived from the BlockEditor refactor (January 2026) and refined during planning for subsequent refactors (February 2026).
+This document captures proven techniques for executing complex, high-risk refactors in this codebase. These guidelines were derived from the BlockEditor refactor (January 2026), refined during planning for subsequent refactors (February 2026), and expanded in April 2026 with patterns for imperative DOM code, async state machines, and singleton services — informed by analysis of `navigation-manager.ts`, `user-storage.ts`, and `context.service.ts`.
 
 ---
 
@@ -29,6 +29,8 @@ Before writing any extraction code, conduct a thorough investigation phase:
 - **Capture baseline metrics**: Record `typecheck` time, `test:ci` time/pass count, `build` time, and known flaky tests. Without baselines, you can't detect the soft metric regressions defined in Success Metrics.
 - **Surface cross-cutting decisions**: Investigation often reveals design choices that affect multiple phases (e.g., mocking strategy, import style, interface changes). Document each as a named decision with options, tradeoffs, and which phases it gates. Resolve all decisions before Phase 1.
 - **Identify domain-specific invariants**: Beyond "tests pass," identify behavioral contracts the refactor must preserve (e.g., "event X fires with payload Y," "function Z is idempotent"). These become rollback triggers — if violated, stop and revert.
+- **Catalog timing contracts**: For code that uses `setTimeout`, `setInterval`, `requestAnimationFrame`, polling loops, or debounce/throttle patterns, document each timing dependency: what triggers it, what duration it expects, what happens if it fires early/late/never, and what cleanup is required. These contracts are invisible to type checking and most unit tests — they must be explicitly identified and tested. See [Timing Contract Inventory](#timing-contract-inventory) for the investigation template.
+- **Map cross-system invariants**: For code that maintains consistency between two or more systems (e.g., localStorage + server storage, DOM state + React state, event producer + consumer), document the consistency model: what guarantees does it provide (eventual consistency, strong consistency, last-write-wins)? What happens during partial failure (one system writes, the other doesn't)? What is the recovery path? These invariants require integration-style tests — standard unit tests with mocked backends won't catch divergence bugs. See [Cross-System Invariant Map](#cross-system-invariant-map) for the investigation template.
 
 This investigation phase should produce **zero code changes** but inform all subsequent design decisions.
 
@@ -233,6 +235,267 @@ interface BlockListProps {
 }
 ```
 
+### Pattern F: Imperative resource manager extraction
+
+**When to use**: Classes or modules that directly manage browser resources — `requestAnimationFrame` handles, `setTimeout`/`setInterval` IDs, `ResizeObserver` instances, `MutationObserver` instances, or DOM element references — outside of React's lifecycle.
+
+**Why this is different from Patterns A-E**: React components and hooks have lifecycle guarantees (unmount cleanup via `useEffect` return, dependency tracking). Imperative resource managers have *manual* lifecycles — the code itself is responsible for allocation, tracking, and cleanup. Extracting a piece of such a manager can split resource ownership across modules, introducing cleanup ordering bugs that didn't exist before.
+
+**Characteristics**:
+- Holds handles/IDs that must be explicitly released (RAF IDs, timeout IDs, observer instances)
+- Cleanup ordering matters: canceling a timeout before disconnecting an observer may produce different behavior than the reverse
+- Often depends on external DOM structure (selectors, `aria-*` attributes, class names) that can change independently
+
+**Process**:
+
+1. **Inventory all managed resources**: List every resource the class allocates, what triggers allocation, and what triggers release. Build a table:
+
+   | Resource | Type | Allocated when | Released when | Depends on |
+   |----------|------|---------------|---------------|------------|
+   | `driftDetectionRafHandle` | RAF ID | `setupPositionTracking()` | `stopDriftDetection()` | DOM element ref |
+   | `dotRemovalTimeout` | Timeout ID | `showHighlight()` | `clearAllHighlights()` or timeout fires | highlight element |
+
+2. **Identify resource ownership groups**: Resources that must be allocated and released together form an ownership group. Never split an ownership group across modules. For example, if a RAF loop reads from a DOM element reference and writes to a highlight element, all three (RAF handle, source ref, target ref) must stay in the same module.
+
+3. **Extract the selector layer first**: If the class queries the DOM using selectors (`querySelector`, `querySelectorAll`, `closest`), extract all selectors into a dedicated module *before* extracting any logic. This isolates the fragile coupling to external DOM structure.
+
+   ```typescript
+   // selectors.ts — extracted first, tested independently
+   export const NAV_SELECTORS = {
+     menuToggle: '#mega-menu-toggle',
+     dockButton: '#dock-menu-button',
+     navItem: 'a[data-testid="data-testid Nav menu item"]',
+     expandSection: 'button[aria-label*="Expand section"]',
+   } as const;
+
+   // Selector health check (run in pre-tests)
+   export function validateSelectors(document: Document): string[] {
+     const missing: string[] = [];
+     for (const [name, selector] of Object.entries(NAV_SELECTORS)) {
+       if (!document.querySelector(selector)) {
+         missing.push(name);
+       }
+     }
+     return missing;
+   }
+   ```
+
+4. **Extract resource lifecycle as a unit**: Each ownership group becomes its own module with explicit `start()`/`stop()` or `create()`/`destroy()` methods. The parent manager composes these lifecycle units.
+
+   ```typescript
+   // drift-detector.ts — one ownership group
+   export class DriftDetector {
+     private rafHandle: number | null = null;
+     private element: HTMLElement | null = null;
+     private highlight: HTMLElement | null = null;
+
+     start(element: HTMLElement, highlight: HTMLElement): void { /* ... */ }
+     stop(): void {
+       if (this.rafHandle !== null) {
+         cancelAnimationFrame(this.rafHandle);
+         this.rafHandle = null;
+       }
+       this.element = null;
+       this.highlight = null;
+     }
+   }
+   ```
+
+5. **Preserve cleanup ordering in the orchestrator**: The parent class calls `stop()` on extracted lifecycle units in the same order as the original cleanup sequence. Document the required ordering with a comment.
+
+**Testing**:
+- **Selector tests**: Verify selectors against a minimal DOM fixture. These tests are the early warning system for Grafana UI changes.
+- **Lifecycle tests**: Use `jest.useFakeTimers()` and manual RAF simulation. Verify that `stop()` after `start()` releases all resources. Verify that `stop()` when not started is a no-op.
+- **Ordering tests**: Verify the cleanup sequence — e.g., stopping drift detection before removing highlight elements, not after.
+
+**Rollback trigger**: If extracting a lifecycle unit causes cleanup to fire in a different order (detectable via mock call order assertions), stop and reconsider the ownership group boundaries.
+
+### Pattern G: Async state machine decomposition
+
+**When to use**: Code that manages concurrent async operations with explicit guards (`isProcessing` flags), queues, debounce timers, or retry logic. Common in storage layers, sync engines, and background task managers.
+
+**Why this is different from Patterns A-C**: Pure utilities and simple hooks have deterministic execution — given the same inputs, they produce the same outputs. Async state machines have *interleaving-dependent* behavior — the result depends on the order in which async operations complete, which operations are in flight when a new one starts, and whether guards/queues correctly serialize access. Extracting a piece of such a machine can change interleaving semantics.
+
+**Characteristics**:
+- Uses flags like `isProcessing`, `hasSynced`, `isInitialized` to guard concurrent access
+- Maintains a queue or buffer of pending operations
+- Has debounce/throttle logic that batches rapid operations
+- Contains "re-check after await" patterns (tail recursion after async gaps)
+
+**Process**:
+
+1. **Draw the state machine**: Before extracting anything, diagram the states and transitions. Use the actual flag/guard variables as state names:
+
+   ```
+   IDLE ──[scheduleWrite]──▶ DEBOUNCING ──[timer fires]──▶ PROCESSING
+     ▲                                                         │
+     │                    ┌──[queue empty]──────────────────────┘
+     │                    │
+     └────────────────────┘
+     
+   PROCESSING ──[new item added during processing]──▶ PROCESSING (re-check tail)
+   ```
+
+2. **Identify the interleaving invariants**: These are the properties that must hold regardless of timing:
+   - "Every item added to the queue is eventually processed or explicitly dropped"
+   - "At most one `processQueue()` executes at a time"
+   - "Items added during processing are not lost (re-check fires)"
+   - "The debounce timer is reset on each new write (latest value wins)"
+
+   Document each invariant. These become your pre-test assertions.
+
+3. **Extract the queue/buffer as a standalone data structure first** (Pattern A — pure utility):
+
+   ```typescript
+   // write-queue.ts — no async, no timers, just data structure
+   export class WriteQueue<T> {
+     private items: T[] = [];
+     
+     enqueue(item: T): void { this.items.push(item); }
+     dequeueAll(): T[] { const batch = this.items; this.items = []; return batch; }
+     get isEmpty(): boolean { return this.items.length === 0; }
+     get size(): number { return this.items.length; }
+   }
+   ```
+
+4. **Extract the scheduling logic separately from the processing logic**: The scheduler (debounce timer, scheduling decisions) and the processor (what to do with queued items) are different concerns. Extract the scheduler as a unit that calls an injected `processFn`:
+
+   ```typescript
+   // debounced-processor.ts
+   export class DebouncedProcessor {
+     private timer: ReturnType<typeof setTimeout> | null = null;
+     private isProcessing = false;
+
+     constructor(
+       private readonly processFn: () => Promise<void>,
+       private readonly debounceMs: number
+     ) {}
+
+     schedule(): void { /* debounce logic */ }
+     async flush(): Promise<void> { /* immediate processing */ }
+     dispose(): void { /* cleanup timer */ }
+   }
+   ```
+
+5. **Reunify with integration tests**: After extracting queue + scheduler + processor, write integration tests that exercise the full pipeline with realistic interleaving:
+
+   ```typescript
+   it('items added during processing are not lost', async () => {
+     const processed: string[] = [];
+     const processor = new DebouncedProcessor(async () => {
+       const batch = queue.dequeueAll();
+       processed.push(...batch);
+       // Simulate: new item arrives during processing
+       queue.enqueue('late-arrival');
+     }, 100);
+     
+     queue.enqueue('first');
+     processor.schedule();
+     await jest.advanceTimersByTimeAsync(100);
+     // Verify re-check picked up the late arrival
+     await jest.advanceTimersByTimeAsync(100);
+     expect(processed).toContain('late-arrival');
+   });
+   ```
+
+**Testing**:
+- **State machine tests**: For each transition in the state diagram, verify the guard conditions and resulting state. Use `jest.useFakeTimers()` to control timing deterministically.
+- **Interleaving tests**: Specifically test the dangerous interleavings: item arrives during processing, `dispose()` called during processing, two `schedule()` calls within the debounce window, `flush()` called while debounce timer is pending.
+- **Invariant tests**: For each interleaving invariant documented in step 2, write a test that would fail if the invariant were violated.
+
+**Rollback trigger**: If an extraction changes the number of times `processFn` is called for the same input sequence (detectable via mock call counts), the interleaving semantics have changed. Stop and re-examine.
+
+### Pattern H: Singleton-to-injectable migration
+
+**When to use**: Static classes or module-level singletons with mutable state that need to be decomposed. Common in service layers (`ContextService`), storage managers, and event systems.
+
+**Why this is different from other patterns**: Singletons create implicit coupling — every consumer imports the module and calls static methods, relying on shared mutable state without declaring that dependency. You can't extract pieces of a singleton using standard patterns because the consumers don't pass the singleton in — they reach for it globally. The refactor must first make the dependency explicit before decomposition is possible.
+
+**Characteristics**:
+- `static` methods and fields on a class, or module-level `let`/`const` variables with mutation
+- Consumers import and call directly: `ContextService.getContextData()`
+- State is shared implicitly: one consumer's write affects another consumer's read
+- Often has initialization guards (`isInitialized`, `hasSubscribed`) that assume single-instance semantics
+
+**Process**:
+
+1. **Make the singleton an instance** (no consumer changes yet):
+
+   ```typescript
+   // BEFORE: static class
+   export class ContextService {
+     private static currentDatasourceType: string | null = null;
+     static getContextData(): Promise<ContextData> { /* uses this.currentDatasourceType */ }
+   }
+
+   // AFTER: instance class + module-level default instance
+   export class ContextService {
+     private currentDatasourceType: string | null = null;
+     getContextData(): Promise<ContextData> { /* uses this.currentDatasourceType */ }
+   }
+
+   // Preserve backward compatibility during migration
+   export const defaultContextService = new ContextService();
+
+   // Re-export static-style accessors (will be removed in Phase 4)
+   export const getContextData = () => defaultContextService.getContextData();
+   ```
+
+   **Commit this alone.** All consumers continue working via the re-exported functions. No behavior change.
+
+2. **Add the instance to a React Context** (or other DI mechanism):
+
+   ```typescript
+   // context-service.provider.tsx
+   const ContextServiceContext = createContext<ContextService>(defaultContextService);
+
+   export function ContextServiceProvider({ service, children }: {
+     service?: ContextService;
+     children: React.ReactNode;
+   }) {
+     return (
+       <ContextServiceContext.Provider value={service ?? defaultContextService}>
+         {children}
+       </ContextServiceContext.Provider>
+     );
+   }
+
+   export function useContextService(): ContextService {
+     return useContext(ContextServiceContext);
+   }
+   ```
+
+   **Commit this alone.** No consumers migrated yet. The provider wraps the app root with the default instance.
+
+3. **Migrate consumers incrementally** (blast-radius order, lightest first):
+
+   ```typescript
+   // BEFORE
+   import { ContextService } from '../context-engine/context.service';
+   const data = await ContextService.getContextData();
+
+   // AFTER
+   import { useContextService } from '../context-engine/context-service.provider';
+   const contextService = useContextService();
+   const data = await contextService.getContextData();
+   ```
+
+   Checkpoint after each consumer tier.
+
+4. **Remove the static facade**: Once all consumers use the injected instance, delete the `defaultContextService` export and the re-exported static-style functions. The singleton is now injectable.
+
+5. **Decompose the instance**: With the singleton converted to an injectable instance, standard extraction patterns (A-E) now apply. Extract sub-services, split state, etc.
+
+**Testing**:
+- **Step 1 tests**: Verify the instance-based class passes the same tests as the static class. Run the existing test suite — if it was testing via static methods, update imports to use `defaultContextService` but don't change assertions.
+- **Step 2 tests**: Render a component with a *test-specific* instance (not the default). Verify it uses the injected instance, not the global. This confirms DI is wired correctly.
+- **Step 3 tests**: After each consumer migration, run `npm run test:ci` and verify no consumer accidentally still uses the static path.
+- **Step 4 tests**: `git grep 'ContextService\.'` (static-style calls) should return zero hits in source code.
+
+**Rollback trigger**: If step 1 (static → instance) causes any test failure, the class has hidden static-initialization-order dependencies. Document them and resolve before proceeding.
+
+**Note on event subscriptions**: If the singleton subscribes to external events (e.g., EchoSrv), the subscription lifecycle must transfer cleanly to the instance. Add explicit `subscribe()`/`unsubscribe()` methods rather than relying on module-load-time side effects. This also enables testing with isolated instances that don't pollute global event state.
+
 ---
 
 ## Verification Protocol
@@ -293,6 +556,12 @@ If the codebase uses window globals (a code smell, but reality):
 | Modal doesn't open | Event handler not wired | Verify callback prop names match |
 | State not clearing | Cleanup function missing dependency | Check useCallback dependency array |
 | Infinite loop | Object/array in useEffect deps | Use useMemo or extract primitives |
+| Highlight stuck on screen | Cleanup handler not called or called in wrong order | Check resource ownership groups (Pattern F); verify cleanup ordering matches original |
+| Data lost after page refresh | Write queue item dequeued but not persisted | Check interleaving invariants (Pattern G); verify re-check fires after async gap |
+| Storage state diverges between tabs | Conflict resolution branch not exercised | Add integration test for the specific timestamp scenario; check cross-system invariant map |
+| RAF/timeout fires after element removed | Stale DOM reference in closure | Verify lifecycle `stop()` is called before element removal; add `isConnected` guard |
+| Wrong recommendations shown | Static singleton state stale from prior navigation | Check event subscription lifecycle; verify `subscribe()`/`unsubscribe()` on instance (Pattern H) |
+| Selector returns null after Grafana upgrade | External DOM structure changed | Run selector health check (Pattern F step 3); update selector constants |
 
 ---
 
@@ -309,6 +578,11 @@ When planning a large refactor, structure your plan with:
 - [ ] Capture baseline metrics (`typecheck` time, `test:ci` time/count, `build` time, flaky tests)
 - [ ] Document cross-cutting decisions with options, tradeoffs, and affected phases (resolve before Phase 1)
 - [ ] Identify domain-specific invariants that become rollback triggers (beyond "tests pass")
+- [ ] Complete [Timing Contract Inventory](#timing-contract-inventory) (if module uses timers, RAF, polling, debounce)
+- [ ] Complete [Cross-System Invariant Map](#cross-system-invariant-map) (if module maintains consistency across two+ systems)
+- [ ] Inventory managed browser resources and define ownership groups (if module uses Pattern F)
+- [ ] Draw async state machine diagram and document interleaving invariants (if module uses Pattern G)
+- [ ] Identify singleton/static mutable state and plan DI migration path (if module uses Pattern H)
 
 ### Phase 0: Baseline behavioral tests (additive tests only; no code changes)
 - [ ] Investigate existing contract/behavioral test coverage
@@ -455,6 +729,9 @@ Append a log entry to the refactor plan after completing each phase. This struct
 6. **Consumer code behavior must change** — the refactor must be transparent to consumers
 7. **A domain-specific invariant is violated** — any rollback trigger identified in Phase -1 fires
 8. **The same extraction fails twice with different approaches** — re-investigate the dependency graph
+9. **Resource cleanup ordering changed** — if mock call order assertions show cleanup happening in a different sequence after extraction, the ownership group boundaries are wrong (Pattern F)
+10. **Async interleaving semantics changed** — if the same input sequence produces a different number of `processFn` calls or different queue drain behavior, the state machine decomposition broke an invariant (Pattern G)
+11. **Cross-system invariant violated** — if integration tests show the two systems diverging (e.g., localStorage has data that server storage doesn't, or vice versa), the extraction split a consistency boundary
 
 **When stopping:**
 - Preserve the current state (don't rollback yet)
@@ -486,6 +763,9 @@ Not every refactor needs the full protocol. For **medium-complexity refactors** 
 - The extraction touches shared state or global singletons
 - More than 5 files are affected
 - You hit an emergency stop condition
+- The module manages browser resources with manual lifecycle (Pattern F applies)
+- The module contains async guards, queues, or debounce logic (Pattern G applies)
+- The module is a static singleton with mutable state (Pattern H applies)
 
 ---
 
@@ -497,6 +777,39 @@ These guidelines exist on a spectrum:
 |------------|--------------|-----------------|----------|
 | Trivial | 1-2 | Rename, add prop, extract small utility | Just make the change |
 | Medium | 3-5 | Clear boundaries, no circular deps | Lightweight variant (above) |
-| High | 6+ | State/hook extraction, circular deps, shared globals | Full protocol |
+| High | 6+ | State/hook extraction, circular deps, shared globals | Full protocol (Patterns A-E) |
+| High (imperative) | Any | Manual resource lifecycle, DOM manipulation, timers/RAF | Full protocol + Pattern F |
+| High (concurrent) | Any | Async guards, queues, debounce, cross-system sync | Full protocol + Pattern G |
+| High (singleton) | Any + many dependents | Static mutable state, implicit global coupling | Full protocol + Pattern H |
 
-**Rule of thumb**: If the refactor touches more than 5 files or involves circular dependencies, use the full protocol. If it touches 3-5 files with clear boundaries, use the lightweight variant. Otherwise, just make the change.
+**Rule of thumb**: If the refactor touches more than 5 files or involves circular dependencies, use the full protocol. If it touches 3-5 files with clear boundaries, use the lightweight variant. Otherwise, just make the change. **Regardless of file count**, if the module manages browser resources (Pattern F), async state machines (Pattern G), or is a static singleton (Pattern H), use the full protocol — these patterns carry structural risk independent of blast radius.
+
+---
+
+## Appendix: Investigation Templates
+
+These templates are referenced by the investigation phase checklist items. Complete the relevant templates during Phase -1.
+
+### Timing Contract Inventory
+
+For each timer, RAF, polling loop, or debounce/throttle in the module:
+
+| ID | Mechanism | Trigger | Duration/Interval | Fires when | Cleanup | What breaks if late | What breaks if never fires |
+|----|-----------|---------|-------------------|------------|---------|--------------------|-----------------------------|
+| T1 | `setTimeout` | `showHighlight()` | `dotDurationMs` | Auto-cleanup enabled | Stored in `activeCleanupHandlers` | Highlight lingers | Highlight stuck permanently |
+| T2 | `requestAnimationFrame` | `setupPositionTracking()` | Every frame | Drift detection enabled | `cancelAnimationFrame` in `stopDriftDetection()` | Highlight position drifts | Position never updates |
+| T3 | Polling loop | `pollForDockButton()` | `pollIntervalMs` × `pollMaxAttempts` | After mega-menu toggle click | Loop exits on match or max attempts | Button not found, operation fails | Same — graceful null return |
+
+**How to use this table**: Each row is a timing contract. During extraction, if a resource from row T1 and a resource from row T2 are split into different modules, verify that their cleanup still fires in the same relative order. If T1's cleanup previously happened *inside* the same method as T2's cleanup, and extraction puts them in separate `stop()` methods, the orchestrator must call them in the original order.
+
+### Cross-System Invariant Map
+
+For each pair of systems that the module keeps in sync:
+
+| Invariant | System A | System B | Consistency model | Failure mode | Recovery | Test strategy |
+|-----------|----------|----------|-------------------|--------------|----------|---------------|
+| "Most recent write wins" | localStorage | Grafana user storage | Last-write-wins (timestamp) | Clock skew between tabs | Higher timestamp wins; equal = no-op | Integration test: simulate write to A, delay, write to B, verify B wins |
+| "Deletions propagate" | localStorage | Grafana user storage | Tombstone (timestamp without data) | Crash between localStorage delete and Grafana write | Next sync sees tombstone timestamp > data timestamp, applies delete | Integration test: delete in A, crash before B sync, restart, verify B deletes |
+| "Queue items not lost" | In-memory write queue | Grafana user storage | At-least-once (re-check after drain) | Item enqueued during `processQueue()` await | Tail recursive re-check processes stragglers | Unit test: enqueue during mock async processing, verify processed |
+
+**How to use this table**: Each row defines a consistency contract between two systems. During extraction, if the code that writes to System A and the code that writes to System B are split into different modules, the invariant must be preserved by the orchestrator. Write an integration test for each invariant *before* the extraction (Phase 0 or per-phase pre-test), and verify it still passes after.
