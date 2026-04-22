@@ -32,6 +32,16 @@ Before writing any extraction code, conduct a thorough investigation phase:
 - **Catalog timing contracts**: For code that uses `setTimeout`, `setInterval`, `requestAnimationFrame`, polling loops, or debounce/throttle patterns, document each timing dependency: what triggers it, what duration it expects, what happens if it fires early/late/never, and what cleanup is required. These contracts are invisible to type checking and most unit tests — they must be explicitly identified and tested. See [Timing Contract Inventory](#timing-contract-inventory) for the investigation template.
 - **Map cross-system invariants**: For code that maintains consistency between two or more systems (e.g., localStorage + server storage, DOM state + React state, event producer + consumer), document the consistency model: what guarantees does it provide (eventual consistency, strong consistency, last-write-wins)? What happens during partial failure (one system writes, the other doesn't)? What is the recovery path? These invariants require integration-style tests — standard unit tests with mocked backends won't catch divergence bugs. See [Cross-System Invariant Map](#cross-system-invariant-map) for the investigation template.
 
+#### Repo-specific investigation overlay
+
+In this repository, the investigation phase must also inventory the repo's **mechanically enforced contracts**. These are not optional niceties — they are part of the behavior a refactor must preserve.
+
+- **Architecture fence**: Record the module's tier from `src/validation/import-graph.ts` and any existing exceptions in `src/validation/architecture.test.ts`. A refactor should preserve or reduce these exceptions, not casually add new ones.
+- **Contract surfaces**: Inventory all `data-testid` and `data-test-*` attributes, storage keys, `CustomEvent` names, window globals, URL/fallback ordering rules, and lazy imports that consumers or tests depend on.
+- **Module-level registries and guards**: Identify module-scope counters, `Map`/`Set` registries, static booleans, restore guards, and singleton initialization flags. These often encode ordering assumptions that are not obvious from the call graph alone.
+- **Scene/model lifecycle**: If the code uses Grafana Scenes or lazy-loaded panels/components, document what is expected to survive remounts, what must only initialize once, and what must reset when display mode or content changes.
+- **Cross-subsystem seams**: For orchestration modules, list every imported subsystem and the behavior that crosses that seam. Example seams: docs panel ↔ docs retrieval, interactive section ↔ requirements manager, context engine ↔ completion storage, content renderer ↔ assistant integration.
+
 This investigation phase should produce **zero code changes** but inform all subsequent design decisions.
 
 ### 3. Tests are safety rails, not refactoring targets
@@ -42,7 +52,9 @@ This investigation phase should produce **zero code changes** but inform all sub
 - Existing tests (especially e2e) are your contract validators
 - If e2e tests pass, the refactor preserves behavior
 
-**Exception**: Only modify existing tests if they test implementation details that necessarily changed, and only after the extraction is stable.
+**Exceptions**:
+- Modify existing tests if they test implementation details that necessarily changed, and only after the extraction is stable.
+- In this repo, some tests intentionally assert **source ownership** of a contract (for example, which file holds a specific `testIds` reference). If a refactor moves that ownership to a new file **without changing the runtime contract**, updating the test to point at the new owner is allowed.
 
 ### 4. Per-phase testing sandwich
 
@@ -63,6 +75,13 @@ Phase N:
 **Baseline behavioral tests** (Phase 0): A broad, shallow smoke suite established before any code changes. This suite runs at every checkpoint across all phases as a regression gate. Baseline tests are **disposable** — they can be deleted after the refactor lands if permanent post-tests provide better coverage. Per-phase pre-tests supplement the baseline — they do not replace it.
 
 **Label test lifecycle intent**: Mark each test file or describe block as disposable or permanent. This prevents test debt accumulation and ensures cleanup happens at the end.
+
+**Seam tripwires**: For orchestration modules that bridge two or more subsystems, add at least one black-box characterization test per high-risk seam before extraction. Do not rely only on leaf tests. Good tripwires check things like:
+- storage/event semantics stay unchanged
+- `data-testid` / `data-test-*` contracts still appear
+- fallback order stays the same
+- completion/analytics side effects still happen once, with the same triggering conditions
+- architecture boundaries and existing ratchets still hold
 
 **Rationale**: Front-loading all contract testing into Phase 0 has a weakness — you're writing behavioral tests for risks you haven't fully characterized yet. By the time you reach high-risk phases, Phase 0 tests may not cover the specific interaction boundaries at risk. Per-phase pre-tests scale testing effort with risk: Phase 1 might need only a quick smoke test confirming the component renders, while Phase 3 needs targeted behavioral tests for the specific hook interactions being decomposed.
 
@@ -95,7 +114,7 @@ This often manifests as a "preparation phase" inserted between risk tiers — e.
 If e2e tests fail after an extraction:
 
 1. **STOP immediately** — do not attempt inline fixes
-2. **Document the failure** in a dedicated file with:
+2. **Document the failure** in the execution log, refactor plan, or PR notes with:
    - Which phase failed
    - Full error output
    - Analysis of likely cause
@@ -496,11 +515,65 @@ interface BlockListProps {
 
 **Note on event subscriptions**: If the singleton subscribes to external events (e.g., EchoSrv), the subscription lifecycle must transfer cleanly to the instance. Add explicit `subscribe()`/`unsubscribe()` methods rather than relying on module-load-time side effects. This also enables testing with isolated instances that don't pollute global event state.
 
+### Pattern I: Module-level registry and lifecycle-guard extraction
+
+**When to use**: Modules that rely on module-scope counters, registries, static booleans, or one-time restore guards. Common in orchestration-heavy components and Scene-backed models.
+
+**Why this matters**: These variables often look like harmless implementation details, but they encode ordering and lifecycle assumptions. Refactoring around them without making ownership explicit can change behavior even when the call graph looks the same.
+
+**Characteristics**:
+- Module-scope `let` counters, `Map`/`Set` registries, or static class booleans
+- Reset functions whose timing matters
+- "Run once" guards that exist to survive remounts or recreated model instances
+- Hidden dependencies on registration order or content load order
+
+**Process**:
+
+1. **Inventory every registry/guard**: What owns it, what mutates it, and what resets it?
+2. **Document ordering semantics**: Is this preserving document order, remount safety, restore-once semantics, or deduplication?
+3. **Add characterization tests first**: Verify reset behavior, re-registration behavior, and remount/reopen behavior before extraction.
+4. **Extract ownership before decomposition**: Move the registry/guard behind a dedicated API or lifecycle object before splitting its consumers.
+5. **Preserve reset points**: The extracted owner must reset at the same moments as the original implementation.
+
+**Testing**:
+- Verify register → reset → re-register behavior
+- Verify multiple mounts/remounts do not duplicate initialization
+- Verify order-sensitive offsets or counters remain stable for the same render/input sequence
+
+**Rollback trigger**: If the same mount/reopen sequence produces different offsets, registration order, or "restore only once" behavior after extraction, stop and re-evaluate ownership.
+
+### Pattern J: Contract-surface extraction for storage, events, and test contracts
+
+**When to use**: Modules whose behavior is externally observed through storage keys, `CustomEvent` names, fallback order, `data-testid` / `data-test-*` attributes, or source-owned contract tests.
+
+**Why this matters**: These are part of the repo's de facto API surface. They are not optional cleanup details. A structurally "successful" refactor that changes one of these silently has still failed.
+
+**Characteristics**:
+- Writes to localStorage/sessionStorage or storage helpers with specific key names
+- Dispatches `CustomEvent`s that other modules subscribe to
+- Exposes stable `data-testid` or `data-test-*` attributes used by tests and tooling
+- Implements ordering rules like `content.json` before `unstyled.html`
+- Has contract tests that verify a specific file owns a reference
+
+**Process**:
+
+1. **Inventory names and semantics**: Not just the identifier string, but what it means and who consumes it.
+2. **Pin the behavior with characterization tests**: Verify the emitted event name, the chosen storage backend/key, the DOM attribute presence, or the fallback order.
+3. **Extract the contract owner deliberately**: If the contract should move to a new file, move ownership in one step and update any source-owned contract tests in the same commit.
+4. **Do not rename "while you're here"**: Contract cleanup is a separate change.
+
+**Testing**:
+- Storage/event integration tests for each invariant
+- Contract tests for `data-testid` / `data-test-*`
+- Tests for fallback ordering when content can be resolved multiple ways
+
+**Rollback trigger**: If a contract test must change its behavioral assertion rather than just its owning file path or import location, you are no longer doing a pure refactor.
+
 ---
 
 ## Verification Protocol
 
-After **every** extraction checkpoint, run the full verification sequence:
+After **every** extraction checkpoint, run verification in layers. Not every tiny extraction needs the most expensive suite, but every phase needs real guardrails.
 
 ```bash
 # 1. Format code (prevents CI failures)
@@ -512,18 +585,37 @@ npm run typecheck
 # 3. Linting
 npm run lint
 
-# 4. Unit tests
+# 4. Targeted tests for the changed module + its contract tests
+#    Examples: architecture ratchets, docs panel contract tests,
+#    interactive data-attribute contract tests, storage/event tests
+npm run test:ci -- <targeted test slice>
+
+# 5. Full unit/integration suite at least once per phase
 npm run test:ci
 
-# 5. End-to-end tests (critical - validates behavior preservation)
+# 6. End-to-end tests after major orchestration changes and before landing
 npm run e2e
 ```
 
-**Do not proceed to the next phase until all checks pass.**
+**Cadence guidance**:
+- Run steps 1-4 after every extraction checkpoint.
+- Run step 5 at the end of each phase and before deleting the old module/facade.
+- Run step 6 after phases that change orchestration, DOM contracts, storage/event semantics, interactive behavior, or cross-subsystem lifecycle — and always before landing.
+
+**Do not proceed to the next phase until the verification appropriate for that checkpoint passes.**
 
 ---
 
 ## Preserving External Contracts
+
+### Architecture fences are API surface for refactors
+
+This repo has a mechanically enforced import fence via `src/validation/architecture.test.ts` and ESLint `no-restricted-imports`.
+
+- Record the current tier of the module before starting.
+- Record any current vertical or lateral allowlist entries that touch the module.
+- Default expectation: a refactor keeps the same fence shape or improves it.
+- Adding a new allowlist entry is not routine cleanup. Treat it as a design decision requiring explicit justification.
 
 ### Test IDs are API surface
 
@@ -537,12 +629,32 @@ Document all `data-testid` attributes that e2e tests depend on:
 
 When extracting components, ensure these IDs remain in the DOM at the same structural level.
 
+### `data-test-*`, storage keys, event names, and fallback order are also API surface
+
+In this repository, behavior can be externally depended on even when users never see it directly. Preserve:
+
+- `data-test-*` attributes used by E2E and orchestration tooling
+- storage key names and which storage backend is used for which content type
+- `CustomEvent` names and payload shapes
+- URL validation and fetch/fallback order
+- lazy import boundaries that exist for bundle or lifecycle reasons
+
+If you need to change one of these, it is a behavior change, not a pure refactor.
+
 ### Window globals and side effects
 
 If the codebase uses window globals (a code smell, but reality):
 1. Search for ALL consumers before removal
 2. Replace with React Context if globals serve cross-component communication
 3. If globals are internal to one component, simple state replacement suffices
+
+### Source-owned contract tests may move with ownership
+
+Some tests in this repo intentionally assert that a particular file owns a contract reference. If ownership moves during a refactor but the runtime contract is preserved:
+
+1. Move the test assertion to the new owning file in the same commit
+2. Do **not** change the asserted runtime contract at the same time
+3. Treat any required behavioral assertion change as a stop signal
 
 ---
 
@@ -574,19 +686,26 @@ When planning a large refactor, structure your plan with:
 - [ ] Diagram internal dependency chain (what calls what inside the module)
 - [ ] Document current prop flows between parent and child components
 - [ ] Identify circular dependencies
-- [ ] List test IDs and external contracts that must be preserved
+- [ ] Record the module's tier in `src/validation/import-graph.ts`
+- [ ] Record any touching entries in `ALLOWED_VERTICAL_VIOLATIONS` / `ALLOWED_LATERAL_VIOLATIONS`
+- [ ] List `data-testid`, `data-test-*`, storage keys, event names, window globals, fallback-order rules, and lazy imports that must be preserved
 - [ ] Capture baseline metrics (`typecheck` time, `test:ci` time/count, `build` time, flaky tests)
 - [ ] Document cross-cutting decisions with options, tradeoffs, and affected phases (resolve before Phase 1)
 - [ ] Identify domain-specific invariants that become rollback triggers (beyond "tests pass")
+- [ ] Identify module-level registries, counters, static guards, and reset points
+- [ ] Identify cross-subsystem seams and write down at least one candidate tripwire test per seam
 - [ ] Complete [Timing Contract Inventory](#timing-contract-inventory) (if module uses timers, RAF, polling, debounce)
 - [ ] Complete [Cross-System Invariant Map](#cross-system-invariant-map) (if module maintains consistency across two+ systems)
 - [ ] Inventory managed browser resources and define ownership groups (if module uses Pattern F)
 - [ ] Draw async state machine diagram and document interleaving invariants (if module uses Pattern G)
 - [ ] Identify singleton/static mutable state and plan DI migration path (if module uses Pattern H)
+- [ ] Identify module-level registry/guard extraction needs (if module uses Pattern I)
+- [ ] Identify storage/event/test-contract extraction needs (if module uses Pattern J)
 
 ### Phase 0: Baseline behavioral tests (additive tests only; no code changes)
 - [ ] Investigate existing contract/behavioral test coverage
 - [ ] Create broad, shallow smoke tests for overall component behavior (mark as **disposable**)
+- [ ] Add at least one black-box tripwire per high-risk cross-subsystem seam
 - [ ] Perform a principal engineer level code review of the resulting tests,
 with an eye towards maintainability. Ensure tests focus on behavior, not implementation
 - [ ] **Meta-validate**: Introduce a deliberate bug (e.g., break a key function), verify at least one baseline test fails, revert. Document which test caught it. If no test fails, the baseline has gaps — fix before proceeding.
@@ -619,7 +738,7 @@ tests reduce the risk of a refactor? Where and how?
 - [ ] **Checkpoint**: Baseline + new tests all passing
 
 ### Phase 4: Consumer migration and cleanup
-- [ ] Update baseline test imports to new paths. If test **logic** must change (not just imports), STOP — this indicates a behavioral regression.
+- [ ] Update baseline test imports to new paths. If a **source-owned contract test** must point at a new file but the runtime contract is unchanged, update it in the same commit. If test **logic** must change, STOP — this indicates a behavioral regression.
 - [ ] Migrate consumers in blast-radius order: lightest consumers first (fewest imports), heaviest last. Checkpoint after each tier.
 - [ ] **Pre-deletion verification**: Search for all remaining references to the old module (`git grep`). Should return zero results in source code before you delete anything.
 - [ ] Delete the old module. No backward-compat facade — consumers are already migrated.
@@ -644,9 +763,15 @@ These are the most frequent causes of refactor failures. Treat them as hard rule
 
 6. **Ignoring anomalies** — If you see something unexpected during extraction, document it. The next phase (or the next agent) might need to know.
 
-7. **Force-fitting the plan** — If reality diverges from the plan, document the divergence and stop if it's significant. Don't bulldoze through obstacles. A plan that doesn't match the code is worse than no plan.
+7. **Breaking the architecture fence "temporarily"** — In this repo, temporary upward-tier imports and new lateral engine imports tend to stick. If a step requires a new ratchet allowlist entry, treat that as a design review moment, not a casual intermediate state.
 
-8. **Retrying the same approach** — If the same extraction fails twice with different implementations, stop. This usually indicates a misunderstanding of the dependency graph, not an implementation problem. Re-investigate before trying again.
+8. **Refactoring an orchestrator with only leaf tests** — A sea of unit tests around helpers does not protect modules like docs panels, content renderers, or section orchestrators. Add seam-level tripwires first.
+
+9. **Changing contract names during extraction** — Renaming storage keys, `CustomEvent`s, `data-test-*`, or fallback semantics as part of a refactor is behavior change. Split it out.
+
+10. **Force-fitting the plan** — If reality diverges from the plan, document the divergence and stop if it's significant. Don't bulldoze through obstacles. A plan that doesn't match the code is worse than no plan.
+
+11. **Retrying the same approach** — If the same extraction fails twice with different implementations, stop. This usually indicates a misunderstanding of the dependency graph, not an implementation problem. Re-investigate before trying again.
 
 ---
 
@@ -661,6 +786,7 @@ Track these metrics in the execution log for each phase.
 | `test:ci` pass rate | 100% | Stop. Do not proceed. |
 | TypeScript compilation | Zero errors | Stop. Fix before continuing. |
 | Circular dependencies | Zero | Stop. Redesign extraction. |
+| Architecture ratchet entries | No new vertical/lateral allowlist entries | Stop. Rework the extraction or explicitly treat it as a design change. |
 | e2e tests | All passing | Stop. Revert and re-analyze. |
 
 ### Soft metrics (track and flag if degraded)
@@ -732,6 +858,8 @@ Append a log entry to the refactor plan after completing each phase. This struct
 9. **Resource cleanup ordering changed** — if mock call order assertions show cleanup happening in a different sequence after extraction, the ownership group boundaries are wrong (Pattern F)
 10. **Async interleaving semantics changed** — if the same input sequence produces a different number of `processFn` calls or different queue drain behavior, the state machine decomposition broke an invariant (Pattern G)
 11. **Cross-system invariant violated** — if integration tests show the two systems diverging (e.g., localStorage has data that server storage doesn't, or vice versa), the extraction split a consistency boundary
+12. **Architecture ratchet grew** — if the refactor requires a new vertical or lateral allowlist entry, stop and decide whether the design still counts as an improvement
+13. **A source-owned contract test now requires a behavioral assertion change** — moving the test to a new owning file is okay; changing what it asserts is a signal that the runtime contract changed
 
 **When stopping:**
 - Preserve the current state (don't rollback yet)
@@ -766,6 +894,8 @@ Not every refactor needs the full protocol. For **medium-complexity refactors** 
 - The module manages browser resources with manual lifecycle (Pattern F applies)
 - The module contains async guards, queues, or debounce logic (Pattern G applies)
 - The module is a static singleton with mutable state (Pattern H applies)
+- The module relies on module-level registries, counters, or one-time lifecycle guards (Pattern I applies)
+- The module owns storage/event/test contracts or fallback-order semantics (Pattern J applies)
 
 ---
 
