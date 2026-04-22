@@ -37,9 +37,11 @@ Before writing any extraction code, conduct a thorough investigation phase:
 In this repository, the investigation phase must also inventory the repo's **mechanically enforced contracts**. These are not optional niceties — they are part of the behavior a refactor must preserve.
 
 - **Architecture fence**: Record the module's tier from `src/validation/import-graph.ts` and any existing exceptions in `src/validation/architecture.test.ts`. A refactor should preserve or reduce these exceptions, not casually add new ones.
+- **Root-level files need manual fence review**: Files that live directly under `src/` (for example `module.tsx`) are only allowlisted today and are not fully covered by the tier ratchet. For these files, manually inventory every relative import and justify why it belongs in bootstrap code rather than a lower tier.
 - **Contract surfaces**: Inventory all `data-testid` and `data-test-*` attributes, storage keys, `CustomEvent` names, window globals, URL/fallback ordering rules, and lazy imports that consumers or tests depend on.
 - **Module-level registries and guards**: Identify module-scope counters, `Map`/`Set` registries, static booleans, restore guards, and singleton initialization flags. These often encode ordering assumptions that are not obvious from the call graph alone.
 - **Scene/model lifecycle**: If the code uses Grafana Scenes or lazy-loaded panels/components, document what is expected to survive remounts, what must only initialize once, and what must reset when display mode or content changes.
+- **Bootstrap ordering and startup side effects**: For entry points and plugin init code, document top-level `await`s, early event listeners and buffers, URL/query-param mutation, storage restore behavior, lazy import boundaries, and window-global assignment in exact execution order. In these files, order is part of behavior.
 - **Cross-subsystem seams**: For orchestration modules, list every imported subsystem and the behavior that crosses that seam. Example seams: docs panel ↔ docs retrieval, interactive section ↔ requirements manager, context engine ↔ completion storage, content renderer ↔ assistant integration.
 
 This investigation phase should produce **zero code changes** but inform all subsequent design decisions.
@@ -50,11 +52,12 @@ This investigation phase should produce **zero code changes** but inform all sub
 - Do NOT modify existing unit tests during the refactor
 - Do NOT modify e2e tests at all
 - Existing tests (especially e2e) are your contract validators
-- If e2e tests pass, the refactor preserves behavior
+- If e2e tests pass, major user-visible behavior is likely preserved, but storage/event/fence contracts still need explicit tripwires
 
 **Exceptions**:
 - Modify existing tests if they test implementation details that necessarily changed, and only after the extraction is stable.
 - In this repo, some tests intentionally assert **source ownership** of a contract (for example, which file holds a specific `testIds` reference). If a refactor moves that ownership to a new file **without changing the runtime contract**, updating the test to point at the new owner is allowed.
+- By the end of the refactor, **permanent** tests must be net-positive. Do not delete disposable safety-net tests until permanent replacements exist and durable coverage is stronger than before.
 
 ### 4. Per-phase testing sandwich
 
@@ -81,6 +84,9 @@ Phase N:
 - `data-testid` / `data-test-*` contracts still appear
 - fallback order stays the same
 - completion/analytics side effects still happen once, with the same triggering conditions
+- initialization and cleanup order stay the same
+- early-event buffering and replay still work
+- URL cleanup, window-global assignment, and auto-open side effects still happen in the same order for bootstrap files
 - architecture boundaries and existing ratchets still hold
 
 **Rationale**: Front-loading all contract testing into Phase 0 has a weakness — you're writing behavioral tests for risks you haven't fully characterized yet. By the time you reach high-risk phases, Phase 0 tests may not cover the specific interaction boundaries at risk. Per-phase pre-tests scale testing effort with risk: Phase 1 might need only a quick smoke test confirming the component renders, while Phase 3 needs targeted behavioral tests for the specific hook interactions being decomposed.
@@ -569,6 +575,38 @@ interface BlockListProps {
 
 **Rollback trigger**: If a contract test must change its behavioral assertion rather than just its owning file path or import location, you are no longer doing a pure refactor.
 
+### Pattern K: Bootstrap and entry-point orchestration extraction
+
+**When to use**: Root-level entry points and startup orchestrators such as `src/module.tsx`, plugin `init()` paths, Scene bootstrap code, or any file with top-level side effects, top-level `await`, early event listeners, lazy imports, URL mutation, or window-global assignment.
+
+**Why this matters**: In bootstrap files, execution order is part of the contract. These files often buffer events before React mounts, mutate URL state before components render, set globals other modules read during startup, or preserve lazy import boundaries for bundle and lifecycle reasons. A refactor can keep the same functions yet still break the app by shifting *when* they run. This risk is higher in this repo because root-level files are not fully covered by the tier ratchet today.
+
+**Characteristics**:
+- Lives directly under `src/` or runs before the first React render
+- Uses top-level `await`, `plugin.init`, or module-load-time side effects
+- Registers early listeners or buffers events before async init completes
+- Reads or mutates URL params, localStorage restore state, or panel mode before mount
+- Assigns window globals or dispatches startup `CustomEvent`s
+- Uses lazy imports to keep bundle size or init sequencing under control
+
+**Process**:
+
+1. **Write the startup timeline first**: List each step in exact order: module load, top-level async init, plugin init, sidebar/panel mount, post-mount replay. Treat this as an invariant document, not nice-to-have notes.
+2. **Classify every side effect**: Mark each step as one of: early event capture, storage restore, URL mutation, global assignment, lazy import boundary, analytics or telemetry binding, or mount trigger.
+3. **Add bootstrap tripwires before extraction**: Cover at least: early buffered events replay, URL param stripping, panel mode restore behavior, window-global assignment, and one-time initialization across remounts or display-mode switches.
+4. **Extract one lifecycle boundary at a time**: Move pre-mount logic, mount-time logic, and post-mount replay in separate steps. Keep the top-level orchestrator thin but intact until the end.
+5. **Preserve lazy import boundaries deliberately**: If a lazy import exists for bundle or startup-order reasons, keep it on the same side of the boundary unless the refactor explicitly treats bundle behavior as part of the change.
+6. **Treat new root-level dependencies as design changes**: If the easiest extraction path adds more direct imports into a root-level file, stop and ask whether the dependency should instead move down into a tiered module.
+
+**Testing**:
+- Cold-start tests: same initial URL, same startup side effects, same auto-open behavior
+- Buffered-event tests: events fired before async init still replay once after init
+- URL/state tests: the same params are stripped or retained in the same order
+- One-time init tests: no duplicate listener registration or restore-once regressions across remounts or panel-mode switches
+- Import audit: root-level imports remain minimal and intentional
+
+**Rollback trigger**: If the same cold-start sequence produces different buffered-event replay, URL state, dock/restore behavior, window-global state, or plugin-init side effects after extraction, stop and re-evaluate. You have changed startup behavior, not just structure.
+
 ---
 
 ## Verification Protocol
@@ -616,6 +654,16 @@ This repo has a mechanically enforced import fence via `src/validation/architect
 - Record any current vertical or lateral allowlist entries that touch the module.
 - Default expectation: a refactor keeps the same fence shape or improves it.
 - Adding a new allowlist entry is not routine cleanup. Treat it as a design decision requiring explicit justification.
+- If the file already sits behind an allowlist entry, add at least one seam tripwire for the behavior that forced the exception. Do not "stack" another exception to make the extraction easier.
+
+### Root-level files are a special case
+
+`src/validation/architecture.test.ts` currently documents that root-level files such as `module.tsx` are effectively outside tier enforcement because their `topLevelDir` is `null`.
+
+- For these files, run a **manual import audit** during investigation.
+- Prefer moving logic down into tiered modules over adding new root-level imports.
+- Treat any new root-level dependency as a design review moment, not a temporary shortcut.
+- If a refactor changes startup ordering in one of these files, require bootstrap tripwires (Pattern K), not just generic unit tests.
 
 ### Test IDs are API surface
 
@@ -688,7 +736,10 @@ When planning a large refactor, structure your plan with:
 - [ ] Identify circular dependencies
 - [ ] Record the module's tier in `src/validation/import-graph.ts`
 - [ ] Record any touching entries in `ALLOWED_VERTICAL_VIOLATIONS` / `ALLOWED_LATERAL_VIOLATIONS`
+- [ ] If the file lives at `src/` root or runs before first render, write an ordered startup timeline (top-level awaits, early listeners, URL mutations, window globals, lazy imports)
+- [ ] For root-level files not fully covered by the tier ratchet, manually audit every relative import and justify it
 - [ ] List `data-testid`, `data-test-*`, storage keys, event names, window globals, fallback-order rules, and lazy imports that must be preserved
+- [ ] Complete [Contract Surface Inventory](#contract-surface-inventory) (required if Pattern J or Pattern K applies)
 - [ ] Capture baseline metrics (`typecheck` time, `test:ci` time/count, `build` time, flaky tests)
 - [ ] Document cross-cutting decisions with options, tradeoffs, and affected phases (resolve before Phase 1)
 - [ ] Identify domain-specific invariants that become rollback triggers (beyond "tests pass")
@@ -706,6 +757,8 @@ When planning a large refactor, structure your plan with:
 - [ ] Investigate existing contract/behavioral test coverage
 - [ ] Create broad, shallow smoke tests for overall component behavior (mark as **disposable**)
 - [ ] Add at least one black-box tripwire per high-risk cross-subsystem seam
+- [ ] For bootstrap/storage/singleton modules, add tripwires for init order, event replay, and contract surfaces before any extraction
+- [ ] Mark which Phase 0 tests are disposable and which later permanent tests will replace or surpass them
 - [ ] Perform a principal engineer level code review of the resulting tests,
 with an eye towards maintainability. Ensure tests focus on behavior, not implementation
 - [ ] **Meta-validate**: Introduce a deliberate bug (e.g., break a key function), verify at least one baseline test fails, revert. Document which test caught it. If no test fails, the baseline has gaps — fix before proceeding.
@@ -773,6 +826,8 @@ These are the most frequent causes of refactor failures. Treat them as hard rule
 
 11. **Retrying the same approach** — If the same extraction fails twice with different implementations, stop. This usually indicates a misunderstanding of the dependency graph, not an implementation problem. Re-investigate before trying again.
 
+12. **Treating bootstrap like a normal module** — Root entry points and plugin init code often hide ordering contracts that ordinary extraction patterns do not protect. If you have not written a startup timeline and bootstrap tripwires, you are guessing.
+
 ---
 
 ## Success Metrics
@@ -787,6 +842,8 @@ Track these metrics in the execution log for each phase.
 | TypeScript compilation | Zero errors | Stop. Fix before continuing. |
 | Circular dependencies | Zero | Stop. Redesign extraction. |
 | Architecture ratchet entries | No new vertical/lateral allowlist entries | Stop. Rework the extraction or explicitly treat it as a design change. |
+| High-risk seam tripwires | At least one passing characterization test per high-risk seam | Stop. Add the missing tripwire before continuing. |
+| Permanent test count | More permanent tests than before, with no net loss of durable coverage | Stop. Add post-tests before deleting disposable safety nets. |
 | e2e tests | All passing | Stop. Revert and re-analyze. |
 
 ### Soft metrics (track and flag if degraded)
@@ -891,6 +948,7 @@ Not every refactor needs the full protocol. For **medium-complexity refactors** 
 - The extraction touches shared state or global singletons
 - More than 5 files are affected
 - You hit an emergency stop condition
+- The module is a root-level bootstrap or startup orchestrator (Pattern K applies)
 - The module manages browser resources with manual lifecycle (Pattern F applies)
 - The module contains async guards, queues, or debounce logic (Pattern G applies)
 - The module is a static singleton with mutable state (Pattern H applies)
@@ -908,17 +966,36 @@ These guidelines exist on a spectrum:
 | Trivial | 1-2 | Rename, add prop, extract small utility | Just make the change |
 | Medium | 3-5 | Clear boundaries, no circular deps | Lightweight variant (above) |
 | High | 6+ | State/hook extraction, circular deps, shared globals | Full protocol (Patterns A-E) |
+| High (bootstrap) | Any | Top-level await, startup ordering, URL/init side effects, early listeners | Full protocol + Pattern K |
 | High (imperative) | Any | Manual resource lifecycle, DOM manipulation, timers/RAF | Full protocol + Pattern F |
 | High (concurrent) | Any | Async guards, queues, debounce, cross-system sync | Full protocol + Pattern G |
 | High (singleton) | Any + many dependents | Static mutable state, implicit global coupling | Full protocol + Pattern H |
 
-**Rule of thumb**: If the refactor touches more than 5 files or involves circular dependencies, use the full protocol. If it touches 3-5 files with clear boundaries, use the lightweight variant. Otherwise, just make the change. **Regardless of file count**, if the module manages browser resources (Pattern F), async state machines (Pattern G), or is a static singleton (Pattern H), use the full protocol — these patterns carry structural risk independent of blast radius.
+**Decision shortcut**:
+- If the module lives at `src/` root, runs before first render, or manages startup order, use the full protocol.
+- If the module manages timers, queues, singletons, registries, or externally observed contracts, use the full protocol.
+- If it touches 3-5 files with clear boundaries and none of the above apply, use the lightweight variant.
+- Otherwise, just make the change.
 
 ---
 
 ## Appendix: Investigation Templates
 
 These templates are referenced by the investigation phase checklist items. Complete the relevant templates during Phase -1.
+
+### Contract Surface Inventory
+
+For each externally observed contract the module owns:
+
+| Surface type | Identifier | Consumer(s) | Semantics to preserve | Current owner | Tripwire test |
+|--------------|------------|-------------|------------------------|---------------|---------------|
+| Storage key | `StorageKeys.TABS` | docs panel restore flow | Same key, same serialization, same restore timing | `user-storage.ts` | Tabs restore after refresh with same active tab |
+| `CustomEvent` | `pathfinder-auto-open-docs` | docs panel auto-open listener | Same event name, payload shape, dispatch timing | `content-renderer.tsx` | Clicking interactive-learning link dispatches once with same detail |
+| Window global | `__pathfinderPluginConfig` | bootstrap + docs panel | Same assignment timing and shape | `module.tsx` | Cold start exposes config before dependent code reads it |
+| Fallback order | `content.json` before `unstyled.html` | docs fetch flow | Same resolution order and stop conditions | `content-fetcher.ts` | Same input URL resolves to same resource in tests |
+| Test contract | `data-testid="docs-panel-container"` | E2E + contract tests | Same DOM presence and ownership or documented move | `docs-panel.tsx` | Existing contract test still passes |
+
+**How to use this table**: Fill one row per contract surface the module owns. If you cannot name the consumer or the exact semantics to preserve, the refactor plan is underspecified. Pattern J and Pattern K work best when this table is completed before any extraction begins.
 
 ### Timing Contract Inventory
 
